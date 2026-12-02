@@ -408,29 +408,49 @@ write_card(int write_block_zero)
   uint32_t uiBlock;
   bool bFailure = false;
   uint32_t uiWriteBlocks = 0;
+  bool write_uid = write_block_zero || magic2 || magic3;
+  /* Gen1a stays unlocked and must not be authenticated. Every other card does. */
+  bool authenticate_writes = true;
 
-  //Determine if we have to unlock the card
   if (write_block_zero) {
-    //If the user is attempting an unlocked write, but has a direct-write type magic card, they don't
-    //need to use the W mode. We'll trigger a warning and let them proceed.
     if (magic2) {
       printf("Note: This card does not require an unlocked write (W) \n");
       write_block_zero = 0;
+    } else if (!unlock_card()) {
+      return false;
+    } else if (unlocked) {
+      authenticate_writes = false;
     } else {
-      //If User has requested an unlocked write, but we're unable to unlock the card, we'll error out.
-      if (!unlock_card()) {
+      /*
+       * Unlock sends HALT before the backdoor command. If the card does not
+       * acknowledge it, the card is left halted and a later write fails.
+       * Wake it and write with a normal key instead.
+       */
+      printf("Note: magic unlock was not acknowledged. Waking the card and writing with key authentication.\n");
+      /*
+       * HALT plus a raw 7-bit exchange leaves the PN532 and the card out of
+       * the normal initiator session. Re-init powers the field down so the
+       * card leaves HALT, then select it again.
+       */
+      if (nfc_initiator_init(pnd) < 0) {
+        nfc_perror(pnd, "nfc_initiator_init");
+        return false;
+      }
+      if (nfc_initiator_select_passive_target(pnd, nmMifare, NULL, 0, &nt) <= 0) {
+        printf("Error: tag was removed\n");
         return false;
       }
     }
   }
 
   printf("Writing %d blocks |", uiBlocks + 1);
-  // Completely write the card, end to start, but skipping block 0
-  for (uiBlock = 4; uiBlock <= uiBlocks; uiBlock++) {
-    // Authenticate everytime we reach the first sector of a new block
-    if (is_first_block(uiBlock)) {
+  for (uiBlock = 0; uiBlock <= uiBlocks; uiBlock++) {
+    if (!write_uid && uiBlock == 0) {
+      continue;
+    }
+
+    if (uiBlock == 1 || is_first_block(uiBlock)) {
       if (bFailure) {
-        // When a failure occured we need to redo the anti-collision
         if (nfc_initiator_select_passive_target(pnd, nmMifare, NULL, 0, &nt) <= 0) {
           printf("!\nError: tag was removed\n");
           return false;
@@ -440,140 +460,66 @@ write_card(int write_block_zero)
 
       fflush(stdout);
 
-      // Try to authenticate for the current sector
-      // If we are are writing to a chinese magic card, we've already unlocked
-      // If we're writing to a One Time Write card, we need to authenticate
-      // If we're writing something else, we'll need to authenticate
-      if ((write_block_zero && magic3) || !write_block_zero) {
+      if (authenticate_writes || magic3) {
         if (!authenticate(uiBlock) && !bTolerateFailures) {
           printf("!\nError: authentication failed for block %02x\n", uiBlock);
           return false;
         }
       }
-
-      if (is_trailer_block(uiBlock)) {
-        if (bFormatCard) {
-          // Copy the default key and reset the access bits
-          memcpy(mp.mpt.abtKeyA, default_key, sizeof(mp.mpt.abtKeyA));
-          memcpy(mp.mpt.abtAccessBits, default_acl, sizeof(mp.mpt.abtAccessBits));
-          memcpy(mp.mpt.abtKeyB, default_key, sizeof(mp.mpt.abtKeyB));
-        } else {
-          // Copy the keys over from our key dump and store the retrieved access bits
-          memcpy(mp.mpt.abtKeyA, mtDump.amb[uiBlock].mbt.abtKeyA, sizeof(mp.mpt.abtKeyA));
-          memcpy(mp.mpt.abtAccessBits, mtDump.amb[uiBlock].mbt.abtAccessBits, sizeof(mp.mpt.abtAccessBits));
-          memcpy(mp.mpt.abtKeyB, mtDump.amb[uiBlock].mbt.abtKeyB, sizeof(mp.mpt.abtKeyB));
-        }
-
-        // Try to write the trailer
-        if (nfc_initiator_mifare_cmd(pnd, MC_WRITE, uiBlock, &mp) == false) {
-          printf("failed to write trailer block %d \n", uiBlock);
-          bFailure = true;
-        }
-      } else {
-        // The first block 0x00 is read only, skip this
-        if (uiBlock == 0 && !write_block_zero && !magic2)
-          continue;
-
-        // Make sure a earlier write did not fail
-        if (!bFailure) {
-          // Try to write the data block
-          if (bFormatCard && uiBlock)
-
-            memset(mp.mpd.abtData, 0x00, sizeof(mp.mpd.abtData));
-          else
-            memcpy(mp.mpd.abtData, mtDump.amb[uiBlock].mbd.abtData, sizeof(mp.mpd.abtData));
-          // do not write a block 0 with incorrect BCC - card will be made invalid!
-          if (uiBlock == 0) {
-            if ((mp.mpd.abtData[0] ^ mp.mpd.abtData[1] ^ mp.mpd.abtData[2] ^ mp.mpd.abtData[3] ^ mp.mpd.abtData[4]) != 0x00 && !magic2) {
-              printf("!\nError: incorrect BCC in MFD file!\n");
-              printf("Expecting BCC=%02X\n", mp.mpd.abtData[0] ^ mp.mpd.abtData[1] ^ mp.mpd.abtData[2] ^ mp.mpd.abtData[3]);
-              return false;
-            }
-          }
-          if (!nfc_initiator_mifare_cmd(pnd, MC_WRITE, uiBlock, &mp)) {
-            bFailure = true;
-            printf("Failure to write to data block %i\n", uiBlock);
-          }
-
-        } else {
-          printf("Failure during write process.\n");
-        }
-      }
     }
-    // Show if the write went well for each block
-    print_success_or_failure(bFailure, &uiWriteBlocks);
-    if ((! bTolerateFailures) && bFailure)
-      return false;
-  }
 
-  //Write Block 0 if necessary
-  if (write_block_zero || magic2 || magic3) {
-    for (uiBlock = 0; uiBlock < 4; uiBlock++) {
+    if (is_trailer_block(uiBlock)) {
+      if (bFormatCard) {
+        memcpy(mp.mpt.abtKeyA, default_key, sizeof(mp.mpt.abtKeyA));
+        memcpy(mp.mpt.abtAccessBits, default_acl, sizeof(mp.mpt.abtAccessBits));
+        memcpy(mp.mpt.abtKeyB, default_key, sizeof(mp.mpt.abtKeyB));
+      } else {
+        memcpy(mp.mpt.abtKeyA, mtDump.amb[uiBlock].mbt.abtKeyA, sizeof(mp.mpt.abtKeyA));
+        memcpy(mp.mpt.abtAccessBits, mtDump.amb[uiBlock].mbt.abtAccessBits, sizeof(mp.mpt.abtAccessBits));
+        memcpy(mp.mpt.abtKeyB, mtDump.amb[uiBlock].mbt.abtKeyB, sizeof(mp.mpt.abtKeyB));
+      }
 
-      // The first block 0x00 is read only, skip this
+      if (nfc_initiator_mifare_cmd(pnd, MC_WRITE, uiBlock, &mp) == false) {
+        printf("failed to write trailer block %d \n", uiBlock);
+        bFailure = true;
+      }
+    } else if (!bFailure) {
+      if (bFormatCard && uiBlock)
+        memset(mp.mpd.abtData, 0x00, sizeof(mp.mpd.abtData));
+      else
+        memcpy(mp.mpd.abtData, mtDump.amb[uiBlock].mbd.abtData, sizeof(mp.mpd.abtData));
       if (uiBlock == 0) {
-        //If the card is not magic, we're gonna skip over
-        if (write_block_zero || magic2 || magic3) {
-          //NOP
+        if ((mp.mpd.abtData[0] ^ mp.mpd.abtData[1] ^ mp.mpd.abtData[2] ^ mp.mpd.abtData[3] ^ mp.mpd.abtData[4]) != 0x00 && !magic2) {
+          printf("!\nError: incorrect BCC in MFD file!\n");
+          printf("Expecting BCC=%02X\n", mp.mpd.abtData[0] ^ mp.mpd.abtData[1] ^ mp.mpd.abtData[2] ^ mp.mpd.abtData[3]);
+          return false;
+        }
+      }
+      if (!nfc_initiator_mifare_cmd(pnd, MC_WRITE, uiBlock, &mp)) {
+        if (uiBlock == 0 && authenticate_writes) {
+          printf("Warning: block 0 was not written, UID stays unchanged. Continuing with the other blocks.\n");
         } else {
-          continue;
-        }
-      }
-
-      if (is_first_block(uiBlock)) {
-        if (bFailure) {
-          // When a failure occured we need to redo the anti-collision
-          if (nfc_initiator_select_passive_target(pnd, nmMifare, NULL, 0, &nt) <= 0) {
-            printf("!\nError: tag was removed\n");
-            return false;
-          }
-          bFailure = false;
-        }
-
-        fflush(stdout);
-        // Try to authenticate for the current sector
-        // If we are are writing to a chinese magic card, we've already unlocked
-        // If we're writing to a One Time Write, we need to authenticate
-        // If we're writing something else, we'll need to authenticate
-        if ((write_block_zero && magic3) || !write_block_zero) {
-          if (!authenticate(uiBlock) && !bTolerateFailures) {
-            printf("!\nError: authentication failed for block %02x\n", uiBlock);
-            return false;
-          }
-        }
-      }
-
-      // Make sure a earlier write did not fail
-      if (!bFailure) {
-        // Try to write the data block
-        if (bFormatCard && uiBlock)
-          memset(mp.mpd.abtData, 0x00, sizeof(mp.mpd.abtData));
-        else
-          memcpy(mp.mpd.abtData, mtDump.amb[uiBlock].mbd.abtData, sizeof(mp.mpd.abtData));
-        // do not write a block 0 with incorrect BCC - card will be made invalid!
-        if (uiBlock == 0) {
-          if ((mp.mpd.abtData[0] ^ mp.mpd.abtData[1] ^ mp.mpd.abtData[2] ^ mp.mpd.abtData[3] ^ mp.mpd.abtData[4]) != 0x00 && !magic2) {
-            printf("!\nError: incorrect BCC in MFD file!\n");
-            printf("Expecting BCC=%02X\n", mp.mpd.abtData[0] ^ mp.mpd.abtData[1] ^ mp.mpd.abtData[2] ^ mp.mpd.abtData[3]);
-            return false;
-          }
-        }
-        if (!nfc_initiator_mifare_cmd(pnd, MC_WRITE, uiBlock, &mp)) {
           bFailure = true;
           printf("Failure to write to data block %i\n", uiBlock);
         }
-
-      } else {
-        printf("Failure during write process.\n");
+      } else if (uiBlock == 0) {
+        /* UID in the auth token is now stale. Select the card again. */
+        memcpy(nt.nti.nai.abtUid, mp.mpd.abtData, 4);
+        if (nfc_initiator_select_passive_target(pnd, nmMifare, NULL, 0, &nt) <= 0) {
+          if (nfc_initiator_init(pnd) < 0 ||
+              nfc_initiator_select_passive_target(pnd, nmMifare, NULL, 0, &nt) <= 0) {
+            printf("!\nError: tag was removed after block 0\n");
+            return false;
+          }
+        }
       }
-
-      // Show if the write went well for each block
-      print_success_or_failure(bFailure, &uiWriteBlocks);
-      if ((! bTolerateFailures) && bFailure)
-        return false;
-
+    } else {
+      printf("Failure during write process.\n");
     }
 
+    print_success_or_failure(bFailure, &uiWriteBlocks);
+    if ((! bTolerateFailures) && bFailure)
+      return false;
   }
 
   printf("|\n");

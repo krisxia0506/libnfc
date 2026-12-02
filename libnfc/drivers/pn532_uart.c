@@ -288,14 +288,33 @@ pn532_uart_open(const nfc_context *context, const nfc_connstring connstring)
   DRIVER_DATA(pnd)->abort_flag = false;
 #endif
 
-  // Check communication using "Diagnose" command, with "Communication test" (0x00)
-  if (pn53x_check_communication(pnd) < 0) {
+  /*
+   * CH340 on macOS can drop the first exchange after open, and the PN532
+   * answer to "RF field on" regularly arrives later than libnfc's 350 ms
+   * default. Retry the link check, then give UART commands a longer budget.
+   */
+  int comm_ok = -1;
+  for (int attempt = 0; attempt < 3; attempt++) {
+    CHIP_DATA(pnd)->power_mode = LOWVBAT;
+    comm_ok = pn53x_check_communication(pnd);
+    if (comm_ok >= 0) {
+      break;
+    }
+    uart_flush_input(DRIVER_DATA(pnd)->port, true);
+  }
+  if (comm_ok < 0) {
     log_put(LOG_GROUP, LOG_CATEGORY, NFC_LOG_PRIORITY_ERROR, "pn53x_check_communication error");
     pn532_uart_close(pnd);
     return NULL;
   }
 
   pn53x_init(pnd);
+  /*
+   * A healthy exchange finishes in well under 200 ms. When the RF field is
+   * switched on, the reply is sometimes lost entirely; fail fast so the
+   * caller can abort the command and retry.
+   */
+  CHIP_DATA(pnd)->timeout_command = 800;
   return pnd;
 }
 
@@ -494,6 +513,10 @@ pn532_uart_receive(nfc_device *pnd, uint8_t *pbtData, const size_t szDataLen, in
   // The PN53x command is done and we successfully received the reply
   return len;
 error:
+  if (pnd->last_error == NFC_ETIMEOUT) {
+    /* PN532 stays inside the current command until the host ACKs it off. */
+    uart_send(DRIVER_DATA(pnd)->port, pn53x_ack_frame, sizeof(pn53x_ack_frame), 0);
+  }
   uart_flush_input(DRIVER_DATA(pnd)->port, true);
   return pnd->last_error;
 }

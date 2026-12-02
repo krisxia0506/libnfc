@@ -2849,7 +2849,19 @@ int
 pn53x_RFConfiguration__RF_field(struct nfc_device *pnd, bool bEnable)
 {
   uint8_t  abtCmd[] = { RFConfiguration, RFCI_FIELD, (bEnable) ? 0x01 : 0x00 };
-  return pn53x_transceive(pnd, abtCmd, sizeof(abtCmd), NULL, 0, -1);
+  int res = NFC_EIO;
+  /*
+   * Enabling the field makes some USB-UART PN532 boards drop the response
+   * after the ACK. The command itself is idempotent, so retry it.
+   */
+  const int attempts = bEnable ? 4 : 1;
+  for (int attempt = 0; attempt < attempts; attempt++) {
+    res = pn53x_transceive(pnd, abtCmd, sizeof(abtCmd), NULL, 0, -1);
+    if (res >= 0) {
+      return res;
+    }
+  }
+  return res;
 }
 
 int

@@ -1,3 +1,20 @@
+December 2, 2026 - 1.8.1
+--------------------
+
+Fork release of libnfc 1.8.0 for PN532 readers on CH340 / macOS.
+This is not an nfc-tools release.
+
+Fixes:
+ - Read PN532 UART frames without FIONREAD, so short replies are not aborted
+ - Claim the serial port with flock() instead of a sticky termios flag
+ - Retry opening the RF field, and give PN532 UART commands 800 ms
+ - nfc-mfclassic writes every block, not only the first block of a sector
+ - After a failed Gen1a unlock, wake the card and write with key authentication
+ - Reselect the card after block 0 changes the UID
+
+December 2, 2026 - 1.8.1 library version
+ - Bump libtool version-info to 6:1:0
+
 May 22, 2020 - 1.8.0
 --------------------
 
